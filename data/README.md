@@ -1,0 +1,2 @@
+# Data
+Download `my2025-fuel-consumption-ratings.csv` (2025 Fuel Consumption Ratings) from the [Government of Canada Open Government Portal](https://open.canada.ca/data/en/dataset/98f1a129-f628-4ce4-b24d-6f16bf24dd64) and place it here. Source: Natural Resources Canada, Open Government Licence – Canada as described in the original report. The CSV is intentionally not bundled. The analysis reads the file using ISO-8859-1 encoding.

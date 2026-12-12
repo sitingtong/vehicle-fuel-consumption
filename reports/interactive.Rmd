@@ -1,0 +1,798 @@
+---
+title: "How Engine Size Relates to Fuel Consumption"
+subtitle: "An interactive analysis of 2025 Canadian vehicle configurations"
+author: "Siting Tong"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    theme: flatly
+    self_contained: true
+---
+
+<style>
+.plotly.html-widget { width: 100% !important; }
+.main-container { max-width: 1080px; }
+.explorer-controls { background: #f4f6f7; padding: 18px; border: 1px solid #dce4e7; border-radius: 5px; margin: 16px 0 8px; }
+.explorer-controls label { display: block; margin: 8px 0 5px; }
+.explorer-controls select { width: 100%; max-width: 440px; }
+.explorer-controls input[type=range] { width: 100%; max-width: 520px; }
+#ar2-prediction { font-size: 1.25em; font-weight: 600; margin-top: 10px; color: #235cb6; }
+.table { font-variant-numeric: tabular-nums; }
+</style>
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = FALSE,
+  fig.width = 8,
+  fig.height = 5,
+  out.width = "100%",
+  message = FALSE,
+  warning = FALSE
+)
+
+library(tidyverse)
+library(lmtest)
+library(car)
+library(sandwich)
+library(plotly)
+
+theme_set(theme_minimal(base_size = 12))
+```
+
+# The question
+
+Fuel consumption ratings provide a standardized way to compare fuel efficiency across vehicle models. Engine size may be associated with fuel consumption, but vehicle class may also account for differences in fuel consumption. Examining their relationship while holding vehicle class fixed can help determine whether engine size provides additional information about fuel efficiency.
+
+**Research question:** Among 2025 light-duty vehicle configurations available in Canada, is engine size (in liters) associated with combined fuel consumption (in L/100 km), when vehicle class is held fixed?
+
+**Null hypothesis (H0):** The true slope of engine size is 0 when vehicle class is included in the linear regression model.
+
+**Alternative hypothesis (HA):** The true slope of engine size is not 0 when vehicle class is included in the model. I expect a positive association because vehicles with larger engines generally consume more fuel.
+
+
+
+This report first examines the unadjusted relationships, then checks the regression model and compares alternative specifications. In the final model explorer, choose a vehicle class and engine size to see how the predicted fuel consumption changes.
+
+# Data and source
+
+```{r read-data}
+data_path <- "data/my2025-fuel-consumption-ratings.csv"
+if (!file.exists(data_path)) {
+  data_path <- "my2025-fuel-consumption-ratings.csv"
+}
+d <- read_csv(
+  data_path,
+  locale = locale(encoding = "ISO-8859-1"),
+  show_col_types = FALSE
+)
+
+model_columns <- c(
+  "Combined (L/100 km)",
+  "Engine size (L)",
+  "Vehicle class"
+)
+
+model_n <- sum(complete.cases(d[model_columns]))
+```
+
+**Dataset:** 2025 Fuel Consumption Ratings, published through the Government of Canada's Open Government Portal.
+
+**Source and documentation:** The dataset and its documentation are available through the [Government of Canada Open Government Portal](https://open.canada.ca/data/en/dataset/98f1a129-f628-4ce4-b24d-6f16bf24dd64).
+
+**Collection and purpose:** Vehicle manufacturers generate fuel consumption ratings using standardized laboratory tests. Environment and Climate Change Canada collects these data, and Natural Resources Canada publishes them to support comparisons of vehicle fuel efficiency.
+
+**Data type:** The ratings are based on standardized vehicle testing rather than simulated observations or measurements of individual drivers' actual fuel use.
+
+**Unit of observation:** Each row represents one 2025 light-duty vehicle configuration available in Canada. A manufacturer or vehicle model may appear in more than one row when configurations differ.
+
+**License:** Open Government Licence – Canada.
+
+**File and format:** The data are provided as a CSV file that can be imported into R.
+
+**Dataset size:** The dataset contains `r nrow(d)` rows and `r ncol(d)` columns.
+
+**Missing values and model sample:** There are `r sum(is.na(d))` missing values in the dataset. All `r model_n` rows have observed values for combined fuel consumption, engine size, and vehicle class and can be used in the regression model.
+
+
+# Variables of Interest
+
+**`Combined (L/100 km)` — Outcome.** This variable measures combined city and highway fuel consumption in liters per 100 kilometers. It is a continuous numeric variable, stored as a double (`<dbl>`) in R. Its observed range is `r min(d[["Combined (L/100 km)"]], na.rm = TRUE)` to `r max(d[["Combined (L/100 km)"]], na.rm = TRUE)` L/100 km, with a mean of `r round(mean(d[["Combined (L/100 km)"]], na.rm = TRUE), 2)` and a standard deviation of `r round(sd(d[["Combined (L/100 km)"]], na.rm = TRUE), 2)` L/100 km.
+
+**`Engine size (L)` — Predictor of interest.** This variable measures engine displacement in liters. It is a continuous numeric variable, stored as a double (`<dbl>`) in R. Its observed range is `r min(d[["Engine size (L)"]], na.rm = TRUE)` to `r max(d[["Engine size (L)"]], na.rm = TRUE)` L, with a mean of `r round(mean(d[["Engine size (L)"]], na.rm = TRUE), 2)` and a standard deviation of `r round(sd(d[["Engine size (L)"]], na.rm = TRUE), 2)` L.
+
+**`Vehicle class` — Other predictor.** This categorical variable groups vehicles by type and size. It is initially stored as a character variable (`<chr>`) in R and will be converted to a factor for regression. It has `r n_distinct(d[["Vehicle class"]])` observed categories. Compact will serve as the reference group. The number of observations in each category is shown below.
+
+```{r vehicle-class-counts}
+d |>
+  count(`Vehicle class`, name = "n") |>
+  arrange(desc(n)) |>
+  knitr::kable(
+    col.names = c("Vehicle class", "Observations"),
+    caption = "Number of observations by vehicle class"
+  )
+```
+
+# Data Wrangling
+
+I renamed the outcome and predictor columns for readability and converted vehicle class from a character variable to a factor. Compact is the reference group, so the other vehicle classes are compared with Compact vehicles. I also added `row_id` to identify individual observations and retained `Make` to examine possible grouping by manufacturer during diagnostics and sensitivity analyses. Manufacturer is not included as a predictor in the primary model.
+
+```{r data-wrangling}
+d <- d |>
+  rename(
+    fuel_consumption = `Combined (L/100 km)`,
+    engine_size = `Engine size (L)`,
+    vehicle_class = `Vehicle class`
+  ) |>
+  mutate(
+    vehicle_class = forcats::fct_relevel(factor(vehicle_class), "Compact"),
+    row_id = row_number()
+  )
+
+
+model_data <- d |>
+  select(
+    row_id, Make, fuel_consumption,
+    engine_size, vehicle_class
+  ) |>
+  drop_na(
+    fuel_consumption, engine_size, vehicle_class
+  )
+```
+
+After removing rows with missing values in the model variables, `r nrow(model_data)` observations remain, and `r nrow(d) - nrow(model_data)` observations were dropped. No missing-value recoding or additional transformations were needed before fitting the first model.
+
+
+# Exploratory Analysis
+
+The following figures examine the distribution of combined fuel consumption and its relationships with engine size and vehicle class before fitting the regression model.
+
+## Distribution of Fuel Consumption
+
+```{r fuel-histogram}
+ggplot(model_data, aes(x = fuel_consumption)) +
+  geom_histogram(binwidth = 1) +
+  labs(
+    x = "Combined fuel consumption (L/100 km)",
+    y = "Number of configurations"
+  )
+```
+
+*Figure 1. Distribution of combined fuel consumption across all 701 vehicle configurations, using bins of 1 L/100 km.*
+
+## Engine Size and Fuel Consumption
+
+*Try it: Hover over a point to see the vehicle configuration, class, engine size and observed fuel consumption. This is the unadjusted relationship, before controlling for class.*
+
+```{r engine-scatterplot}
+scatter_data <- model_data |>
+  left_join(d |> select(row_id, Model), by = "row_id") |>
+  mutate(hover = paste0(
+    Make, " ", Model,
+    "<br>Row: ", row_id,
+    "<br>Class: ", vehicle_class,
+    "<br>Engine size: ", engine_size, " L",
+    "<br>Observed: ", fuel_consumption, " L/100 km"
+  ))
+
+p_scatter <- ggplot(scatter_data,
+       aes(x = engine_size, y = fuel_consumption)) +
+  geom_point(aes(text = hover), alpha = 0.4) +
+  labs(
+    x = "Engine size (L)",
+    y = "Combined fuel consumption (L/100 km)"
+  )
+
+plotly::ggplotly(p_scatter, tooltip = "text") |>
+  plotly::config(displaylogo = FALSE, responsive = TRUE)
+```
+
+*Figure 2. Each point represents a vehicle configuration. Larger engines generally have higher fuel consumption, but the points pool all classes.*
+
+## Fuel Consumption by Vehicle Class
+
+```{r class-boxplot, fig.width=8, fig.height=6}
+class_counts <- model_data |>
+  count(vehicle_class)
+
+median_by_class <- function(cl) {
+  median(model_data$fuel_consumption[model_data$vehicle_class == cl])
+}
+
+class_labels <- setNames(
+  paste0(class_counts$vehicle_class,
+         " (n=", class_counts$n, ")"),
+  as.character(class_counts$vehicle_class)
+)
+
+ggplot(model_data,
+       aes(x = fuel_consumption,
+           y = forcats::fct_reorder(vehicle_class, fuel_consumption,
+                                    .fun = median))) +
+  geom_boxplot() +
+  scale_y_discrete(labels = function(x) unname(class_labels[x])) +
+  labs(
+    x = "Combined fuel consumption (L/100 km)",
+    y = "Vehicle class (sample size)"
+  )
+
+```
+
+*Figure 3. Fuel consumption by vehicle class, ordered by median; sample sizes appear beside the class labels.*
+
+## Correlation
+
+```{r correlation-table}
+model_data |>
+  select(fuel_consumption, engine_size) |>
+  cor() |>
+  knitr::kable(
+    digits = 3,
+    caption = "Pearson correlations between numeric variables"
+  )
+```
+
+*Combined fuel consumption is slightly right-skewed, with most values around 8–13 L/100 km and a few unusually high ratings; higher L/100 km means lower fuel efficiency. The scatterplot shows a positive unadjusted association between engine size and fuel consumption (Pearson r = `r round(cor(model_data$engine_size, model_data$fuel_consumption), 3)`). The configuration with an 8-L engine and a rating of 25 L/100 km warrants checking in the influence diagnostics. Vehicle classes also differ: Standard pickups and Standard SUVs both have a median of `r round(median_by_class("Pickup truck: Standard"), 1)` L/100 km, compared with `r round(median_by_class("Compact"), 1)` L/100 km for Compact vehicles. These unadjusted differences motivate controlling for vehicle class; the plots cannot by themselves show the engine-size association after that adjustment.*
+
+
+
+# The First Model
+
+I fitted a multiple linear regression model with combined fuel consumption as the outcome, engine size as the predictor of interest, and vehicle class as an additional predictor. Engine size was included to examine its association with fuel consumption, while vehicle class was included because different types of vehicles may have different fuel consumption ratings and engine sizes.
+
+
+```{r first-model}
+first_model <- lm(
+  fuel_consumption ~ engine_size + vehicle_class,
+  data = model_data
+)
+
+s_first <- summary(first_model)
+
+```
+
+
+The model explained `r round(s_first$r.squared * 100, 2)`% of the variance in combined fuel consumption (R² = `r round(s_first$r.squared, 4)`, adjusted R² = `r round(s_first$adj.r.squared, 4)`). The overall model was statistically significant, F(`r s_first$fstatistic[2]`, `r s_first$fstatistic[3]`) = `r round(s_first$fstatistic[1], 2)`, p < .001.
+
+The coefficients with p-values below .05 were the intercept, engine size, Minicompact, Standard pickup truck, Small SUV, Standard SUV, Subcompact, and Two-seater. The vehicle class coefficients are compared with Compact, the reference group.
+
+
+# Checking the Model
+
+## Linearity
+
+I examined the residuals against the fitted values to check whether the linear model adequately captures the relationship.
+
+```{r check-linearity}
+plot(first_model, which = 1)
+```
+
+*The residuals are generally scattered around zero, but the smoothed line bends downward at higher fitted values, where fewer observations are available. This suggests that linearity may not be fully met in this region. A straight-line model may not adequately capture the relationship, potentially leading to systematic overprediction or underprediction. Observations 113 (Bugatti Mistral) and 243 (Ford Mustang GTD), labeled in the plot, are also identified in the influence diagnostics.*
+
+## Independence
+
+The dataset contains one observation per vehicle configuration, with no repeated measurements over time. However, multiple configurations may come from the same manufacturer, so observations within manufacturers may not be fully independent.
+
+```{r check-independence, fig.width=8, fig.height=9}
+model_data <- model_data |>
+  mutate(residual = residuals(first_model))
+
+ggplot(
+  model_data,
+  aes(x = residual,
+      y = forcats::fct_reorder(Make, residual, .fun = median))
+) +
+  geom_boxplot() +
+  geom_vline(xintercept = 0) +
+  labs(
+    x = "Residual (L/100 km)",
+    y = "Manufacturer"
+  )
+```
+
+```{r dw-test, results='hide'}
+sorted <- model_data |>
+  arrange(Make)
+
+sorted_model <- lm(
+  fuel_consumption ~ engine_size + vehicle_class,
+  data = sorted
+)
+
+dwtest(sorted_model)
+```
+
+*The residual boxplots show systematic differences across manufacturers: Toyota and Mazda tend to have negative residuals, while Genesis and Cadillac tend to have positive residuals. After sorting observations by manufacturer, the Durbin-Watson test gave DW = 1.0216, p < .001, rejecting the null hypothesis of no first-order autocorrelation in this ordering. However, configurations within a manufacturer have no meaningful sequential order, so this test does not directly establish within-manufacturer dependence. Independence therefore remains uncertain. If errors are correlated within manufacturers, conventional standard errors may be underestimated.*
+
+
+## Equal Variance
+
+I used the residuals versus fitted values plot shown in the linearity check to examine whether the residual spread changes across fitted values.
+
+```{r check-equal-variance, results='hide'}
+bptest(first_model)
+```
+*The residuals versus fitted values plot does not show a clear widening or narrowing pattern. The Breusch-Pagan test gave BP = 20.762, df = 13, p = .0778. The null hypothesis is that the error variance is constant. Since p > .05, we fail to reject the null hypothesis. There is no strong evidence of unequal variance in this model, although a non-significant result does not establish that the assumption is perfectly satisfied.*
+
+
+
+## Normality
+
+```{r check-normality, results='hide'}
+plot(first_model, which = 2)
+
+shapiro.test(residuals(first_model))
+```
+
+*Most residuals follow the reference line in the Q-Q plot, but deviations appear in both tails, especially the upper tail. The Shapiro-Wilk test gave W = 0.99301, p = .002323. The null hypothesis is that the residuals are normally distributed. Since p < .05, we reject the null hypothesis, suggesting that normality is not fully met. However, with 701 observations and deviations mainly in the tails, the effect on statistical inference may be limited, provided the other model assumptions are adequately addressed.*
+
+
+## Overlap Between Predictors
+
+To assess overlap between predictors, I calculated the variance inflation factor (VIF) for engine size by regressing it on vehicle class. I also used `vif()` to examine both predictors.
+
+```{r check-vif, results='hide'}
+predictor_on_others <- lm(
+  engine_size ~ vehicle_class,
+  data = model_data
+)
+
+1 / (1 - summary(predictor_on_others)$r.squared)
+
+vif(first_model)
+```
+*The manually calculated VIF for engine size was 1.410, matching the result from `vif()`. For vehicle class, the squared adjusted GVIF was 1.029. Both values are well below the common thresholds of 5 and 10, suggesting no substantial multicollinearity between the predictors. Therefore, predictor overlap does not appear to be a concern for this model.*
+
+
+## Influential Observations
+
+I used Cook's distance, DFFITS, and DFBETAS to identify observations that may strongly influence the model estimates.
+
+```{r check-influence}
+n <- nrow(model_data)
+p <- length(coef(first_model))
+
+model_data <- model_data |>
+  mutate(
+    cook = cooks.distance(first_model),
+    dffits = dffits(first_model),
+    dfbetas_interest = dfbetas(first_model)[, "engine_size"]
+  )
+
+model_data |>
+  summarize(
+    past_cook = sum(cook > 4 / n),
+    past_dffits = sum(abs(dffits) > 2 * sqrt(p / n)),
+    past_dfbetas = sum(abs(dfbetas_interest) > 2 / sqrt(n))
+  ) |>
+  knitr::kable(
+    caption = "Observations exceeding influence thresholds"
+  )
+```
+
+```{r influential-vehicles}
+model_data <- model_data |>
+  mutate(
+    past_all = cook > 4 / n &
+      abs(dffits) > 2 * sqrt(p / n) &
+      abs(dfbetas_interest) > 2 / sqrt(n)
+  )
+
+influential <- model_data |>
+  filter(past_all) |>
+  left_join(
+    d |> select(row_id, Model),
+    by = "row_id"
+  )
+
+knitr::kable(
+  influential |>
+    select(row_id, Make, Model),
+  caption = "Observations exceeding all three influence thresholds"
+)
+```
+
+*Twelve observations exceeded all three influence thresholds, suggesting that these configurations may have a substantial influence on the fitted model. These thresholds flag observations for further investigation rather than automatic removal. I therefore compare the model with and without these observations in the Remediation section.*
+
+# Remediation
+
+## Sensitivity Analysis: Influential Observations
+
+To assess the influence of the 12 observations that exceeded all three thresholds, I temporarily excluded them and refitted the same regression model.
+
+```{r influence-sensitivity, results='hide'}
+without <- model_data |>
+  filter(!past_all)
+
+refit <- lm(
+  fuel_consumption ~ engine_size + vehicle_class,
+  data = without
+)
+
+rbind(
+  first_model = coef(summary(first_model))["engine_size", ],
+  refit = coef(summary(refit))["engine_size", ]
+)
+
+summary(first_model)$r.squared
+summary(refit)$r.squared
+
+normality_without <- shapiro.test(residuals(refit))
+```
+
+*After excluding the 12 observations that exceeded all three influence thresholds, the coefficient for engine size decreased from 1.5841 to 1.4975 but remained positive and statistically significant (p < .001 in both models). R² changed only slightly, from 0.6629 to 0.6625. These results suggest that the association between engine size and fuel consumption, holding vehicle class fixed, is not strongly dependent on these observations. The Shapiro-Wilk test on the refitted model still rejected normality (W = `r round(unname(normality_without$statistic), 4)`, p = `r round(normality_without$p.value, 4)`), so excluding these observations did not resolve the normality concern. The flagged observations include high-consumption vehicles such as the Bugatti Mistral and fuel-efficient hybrids such as the Honda Civic Hatchback Hybrid. These appear to be plausible vehicle configurations rather than recording errors, so I retained them in the final model.*
+
+
+
+## Manufacturer Adjustment
+
+To address possible grouping by manufacturer, I added `Make` as another categorical predictor. This allows the model to account for differences in average fuel consumption across manufacturers.
+
+```{r manufacturer-adjustment, results='hide'}
+make_data <- model_data |>
+  mutate(Make = factor(Make))
+
+make_model <- lm(
+  fuel_consumption ~ engine_size + vehicle_class + Make,
+  data = make_data
+)
+
+coef(summary(make_model))["engine_size", ]
+summary(make_model)$r.squared
+summary(make_model)$adj.r.squared
+
+make_bp <- bptest(make_model)
+make_sw <- shapiro.test(residuals(make_model))
+```
+
+
+*Adding manufacturer reduced the engine-size coefficient from 1.5841 to 1.4354, while the association remained positive and significant (p < .001 in both models). This decrease suggests that manufacturer-related differences account for part of the original class-adjusted association. R² increased from 0.6629 to 0.7699 (adjusted R²: 0.6565 to 0.7519), but the revised model still showed unequal variance (BP = 153.18, p < .001) and non-normal residuals (W = 0.98905, p < .001). Including Make also adds 38 indicator coefficients and changes the comparison to configurations within the same class and manufacturer, without guaranteeing independent errors. Therefore, its higher R² alone does not justify replacing the original model.*
+
+## Robust Standard Errors
+
+```{r original-model-robust-se, results='hide'}
+# Compare standard and robust inference
+coef(summary(first_model))["engine_size", ]
+
+coeftest(
+  first_model,
+  vcov = vcovHC(first_model, type = "HC3")
+)["engine_size", ]
+```
+
+*Although the Breusch-Pagan test did not reject constant variance in the original model, I also examined HC3 robust standard errors as a sensitivity analysis. The HC3 standard error for engine size was 0.0698, compared with the conventional standard error of 0.0628. The coefficient remained 1.5841 and statistically significant (p < .001). Since HC3 changes the estimated standard errors rather than the fitted model, the coefficients and R² remain unchanged. However, HC3 does not address possible within-manufacturer dependence.*
+
+## Quadratic Term for Linearity
+
+```{r quadratic-without-manufacturer, echo=FALSE, results='hide', fig.width=7, fig.height=4.5}
+quadratic_simple <- lm(
+  fuel_consumption ~ engine_size + I(engine_size^2) +
+    vehicle_class,
+  data = model_data
+)
+
+# Compare model fit
+summary(first_model)$r.squared
+summary(quadratic_simple)$r.squared
+
+summary(first_model)$adj.r.squared
+summary(quadratic_simple)$adj.r.squared
+
+# Test the quadratic term
+anova(first_model, quadratic_simple)
+
+# Check linearity
+plot(quadratic_simple, which = 1)
+
+# Examine the quadratic model coefficients
+coef(summary(quadratic_simple))[
+  c("engine_size", "I(engine_size^2)"), 
+]
+
+# Check equal variance
+bptest(quadratic_simple)
+
+# Check normality
+shapiro.test(residuals(quadratic_simple))
+```
+
+*Adding a quadratic engine-size term increased R² from 0.6629 to 0.6651 (a gain of only 0.0022). Although the nested-model test was significant, F(1, 686) = 4.56, p = .033, the improvement in explained variance was small. The linear-term estimate increased from 1.5841 to 2.1752 (p < .001), but it no longer represents a constant slope in a quadratic model, so the estimates are not directly comparable. The residual plot still showed some curvature at higher fitted values; the Breusch-Pagan test now rejected equal variance (BP = 24.491, p = .0399), and Shapiro-Wilk still rejected normality (W = 0.99243, p = .0012). I therefore retained the simpler model because the additional term did not resolve the diagnostic concerns.*
+
+*Overall, the sensitivity analyses did not reverse the positive association between engine size and fuel consumption. I retained the original class-adjusted linear model because it directly matches the research question and avoids the large increase in parameters introduced by manufacturer indicators; this does not establish that it is statistically superior. I did not transform the outcome solely to address the Shapiro-Wilk result, since the Q-Q deviations were mainly in the tails and the sample contains 701 observations. Mild nonlinearity, non-normality, and possible within-manufacturer dependence remain limitations.*
+
+
+## Sensitivity comparison at a glance
+
+```{r sensitivity-summary}
+robust_engine <- lmtest::coeftest(first_model,
+  vcov. = sandwich::vcovHC(first_model, type = "HC3"))["engine_size", ]
+comparison <- tibble(
+  Model = c("Original / final", "Without 12 flagged configurations",
+            "With manufacturer", "Original with HC3 standard errors",
+            "With quadratic engine-size term"),
+  Observations = c(nobs(first_model), nobs(refit), nobs(make_model),
+                   nobs(first_model), nobs(quadratic_simple)),
+  `Engine-size coefficient` = c(
+    sprintf("%.4f", coef(first_model)["engine_size"]),
+    sprintf("%.4f", coef(refit)["engine_size"]),
+    sprintf("%.4f", coef(make_model)["engine_size"]),
+    sprintf("%.4f", robust_engine[1]),
+    paste0(sprintf("%.4f", coef(quadratic_simple)["engine_size"]), " (linear term)")),
+  `R-squared` = sprintf("%.4f", c(summary(first_model)$r.squared,
+     summary(refit)$r.squared, summary(make_model)$r.squared,
+     summary(first_model)$r.squared, summary(quadratic_simple)$r.squared))
+)
+knitr::kable(comparison, caption = "Comparison of the models and inference checks in the original report")
+```
+
+The quadratic model's linear coefficient is not a constant slope and should not be compared directly with the other coefficients. HC3 changes the standard errors, not the model's fitted values. The final model retains all 701 configurations.
+
+# The Final Model and Its Interpretation
+
+```{r final-model}
+final_model <- lm(
+  fuel_consumption ~ engine_size + vehicle_class,
+  data = model_data
+)
+
+final_table <- coef(summary(final_model))
+s_final <- summary(final_model)
+
+# Check that the input file and final estimates match the submitted report.
+stopifnot(
+  nrow(model_data) == 701,
+  n_distinct(model_data$vehicle_class) == 13,
+  sum(model_data$past_all) == 12,
+  round(unname(coef(final_model)["engine_size"]), 4) == 1.5841,
+  round(s_final$r.squared, 4) == 0.6629,
+  round(unname(coef(refit)["engine_size"]), 4) == 1.4975
+)
+```
+
+```{r final-table-labels, include=FALSE}
+rownames(final_table) <- c(
+  "Intercept",
+  "Engine size (L)",
+  "Full-size (vs. Compact)",
+  "Mid-size (vs. Compact)",
+  "Minicompact (vs. Compact)",
+  "Minivan (vs. Compact)",
+  "Small pickup truck (vs. Compact)",
+  "Standard pickup truck (vs. Compact)",
+  "Small SUV (vs. Compact)",
+  "Standard SUV (vs. Compact)",
+  "Mid-size station wagon (vs. Compact)",
+  "Small station wagon (vs. Compact)",
+  "Subcompact (vs. Compact)",
+  "Two-seater (vs. Compact)"
+)
+```
+
+```{r final-coefficients, echo=FALSE}
+display_table <- as.data.frame(final_table)
+
+colnames(display_table) <- c(
+  "Estimate", "Std. error", "t", "p"
+)
+
+display_table$p <- ifelse(
+  display_table$p < .0001,
+  "< .0001",
+  sprintf("%.4f", display_table$p)
+)
+
+knitr::kable(
+  display_table,
+  format = "html",
+  digits = 4,
+  caption = "Coefficients of the final regression model"
+)
+```
+
+
+## Model Fit
+
+The final model explained `r round(s_final$r.squared * 100, 2)`% of the variance in combined fuel consumption (R² = `r round(s_final$r.squared, 4)`, adjusted R² = `r round(s_final$adj.r.squared, 4)`). The residual standard error was `r round(s_final$sigma, 2)` L/100 km. The overall model was statistically significant, F(`r s_final$fstatistic[2]`, `r s_final$fstatistic[3]`) = `r round(s_final$fstatistic[1], 2)`, p < .001.
+
+
+## Interpretation of Coefficients
+
+**Intercept.** The intercept predicts fuel consumption of 5.20 L/100 km for a Compact vehicle with an engine size of 0 L. This is outside the observed engine size range of 1.2–8.0 L, so the intercept has limited practical meaning.
+
+**Engine size.** Holding vehicle class fixed, each additional liter of engine size is associated with approximately 1.58 more L/100 km of combined fuel consumption.
+
+**Vehicle class.** Holding engine size fixed, each coefficient represents the predicted difference in combined fuel consumption relative to Compact vehicles. The positive estimates indicate higher predicted consumption (in L/100 km) for Full-size (+0.27), Minicompact (+1.55), Small pickup truck (+0.72), Standard pickup truck (+2.01), Small SUV (+0.68), Standard SUV (+1.73), Mid-size station wagon (+1.57), Small station wagon (+0.57), Subcompact (+0.94), and Two-seater (+1.62). The negative estimates indicate lower predicted consumption for Mid-size (-0.47) and Minivan (-0.60). These are point estimates; not every class difference is statistically significant, and estimates for classes with few configurations are less precise (see the coefficient table).
+
+
+## Explore the final model
+
+**Try it:** Select Compact and move the engine-size slider from 2.0 L to 3.0 L. The predicted consumption increases by about 1.58 L/100 km. Then choose a different vehicle class and compare predictions at engine sizes shared by both classes. The fitted lines have the same slope because the model does not include an engine-size-by-class interaction.
+
+```{r explorer-data, include=FALSE}
+# Use the exact final regression model, not rounded coefficients.
+# Precompute predictions over each class's observed engine-size range.
+# All calculations are performed in R when the HTML is rendered.
+class_names <- levels(model_data$vehicle_class)
+observed <- model_data |>
+  left_join(d |> select(row_id, Model), by = "row_id")
+
+explorer_classes <- lapply(class_names, function(cl) {
+  obs <- observed |> filter(vehicle_class == cl)
+  sizes <- sort(unique(round(c(seq(min(obs$engine_size),
+    max(obs$engine_size), by = 0.1), max(obs$engine_size),
+    obs$engine_size), 8)))
+  new_data <- data.frame(engine_size = sizes,
+    vehicle_class = factor(rep(cl, length(sizes)), levels = class_names))
+  pred <- as.numeric(predict(final_model, newdata = new_data))
+  list(
+    name = cl,
+    obs_x = as.list(obs$engine_size),
+    obs_y = as.list(obs$fuel_consumption),
+    obs_text = as.list(paste0(obs$Make, " ", obs$Model,
+      "<br>Row: ", obs$row_id,
+      "<br>Engine size: ", obs$engine_size, " L",
+      "<br>Observed: ", obs$fuel_consumption, " L/100 km")),
+    grid_x = as.list(sizes),
+    grid_y = as.list(pred),
+    grid_text = as.list(paste0(cl, "<br>Engine size: ", sizes,
+      " L<br>Predicted: ", sprintf("%.2f", pred), " L/100 km"))
+  )
+})
+compact <- explorer_classes[[match("Compact", class_names)]]
+start_index <- which.min(abs(unlist(compact$grid_x) - 2))
+```
+
+```{r explorer-controls}
+htmltools::tags$div(class = "explorer-controls",
+  htmltools::tags$label(`for` = "ar2-class", "Vehicle class"),
+  htmltools::tags$select(id = "ar2-class", class = "form-control",
+    lapply(class_names, function(cl) {
+      if (cl == "Compact") {
+        htmltools::tags$option(value = cl, selected = "selected", cl)
+      } else {
+        htmltools::tags$option(value = cl, cl)
+      }
+    })),
+  htmltools::tags$label(`for` = "ar2-engine", "Engine size: ",
+    htmltools::tags$span(id = "ar2-engine-label",
+      sprintf("%.1f L", compact$grid_x[[start_index]]))),
+  htmltools::tags$input(id = "ar2-engine", type = "range", min = 0,
+    max = length(compact$grid_x) - 1, step = 1, value = start_index - 1),
+  htmltools::tags$div(id = "ar2-prediction", `aria-live` = "polite",
+    sprintf("Predicted fuel consumption: %.2f L/100 km",
+      compact$grid_y[[start_index]])),
+  htmltools::tags$p(id = "ar2-range", class = "text-muted",
+    sprintf("Observed engine-size range: %.1f to %.1f L",
+      min(unlist(compact$grid_x)), max(unlist(compact$grid_x))))
+)
+```
+
+```{r model-explorer}
+# Convert list arrays back to numeric vectors for the initial plot.
+# Plotly updates these three traces in the browser when a control changes.
+p_explorer <- plotly::plot_ly() |>
+  plotly::add_markers(x = unlist(compact$obs_x), y = unlist(compact$obs_y),
+    text = unlist(compact$obs_text), hoverinfo = "text",
+    name = "Observed configurations",
+    marker = list(color = "#9ca3af", opacity = 0.6, size = 7)) |>
+  plotly::add_lines(x = unlist(compact$grid_x), y = unlist(compact$grid_y),
+    text = unlist(compact$grid_text), hoverinfo = "text",
+    name = "Final model predictions", line = list(color = "#2563eb", width = 3)) |>
+  plotly::add_markers(x = compact$grid_x[[start_index]],
+    y = compact$grid_y[[start_index]], text = compact$grid_text[[start_index]],
+    hoverinfo = "text", name = "Selected prediction",
+    marker = list(color = "#2563eb", size = 13,
+      line = list(color = "white", width = 1.5))) |>
+  plotly::layout(
+    xaxis = list(title = "Engine size (L)", zeroline = FALSE),
+    yaxis = list(title = "Combined fuel consumption (L/100 km)", zeroline = FALSE),
+    legend = list(orientation = "h", x = 0, y = -0.22),
+    margin = list(l = 75, r = 20, b = 100, t = 20),
+    hovermode = "closest", showlegend = TRUE) |>
+  plotly::config(displaylogo = FALSE, responsive = TRUE)
+
+htmlwidgets::onRender(p_explorer, '
+function(el, x, data) {
+  const classSelect = document.getElementById("ar2-class");
+  const slider = document.getElementById("ar2-engine");
+  const engineLabel = document.getElementById("ar2-engine-label");
+  const predictionLabel = document.getElementById("ar2-prediction");
+  const rangeLabel = document.getElementById("ar2-range");
+  const classes = data.classes;
+  if (!classSelect || !slider || !engineLabel || !predictionLabel || !rangeLabel) return;
+
+  const currentClass = () => classes.find(c => c.name === classSelect.value);
+  const selectedIndex = () => Number(slider.value);
+
+  function updateLabels(c, i) {
+    const size = Number(c.grid_x[i]);
+    const predicted = Number(c.grid_y[i]);
+    engineLabel.textContent = size.toFixed(1) + " L";
+    predictionLabel.textContent = "Predicted fuel consumption: " +
+      predicted.toFixed(2) + " L/100 km";
+    rangeLabel.textContent = "Observed engine-size range: " +
+      Number(c.grid_x[0]).toFixed(1) + " to " +
+      Number(c.grid_x[c.grid_x.length - 1]).toFixed(1) + " L";
+  }
+
+  function changeEngine() {
+    const c = currentClass();
+    const i = selectedIndex();
+    updateLabels(c, i);
+    Plotly.restyle(el, {x: [[c.grid_x[i]]], y: [[c.grid_y[i]]],
+      text: [[c.grid_text[i]]]}, [2]);
+  }
+
+  function changeClass() {
+    const c = currentClass();
+    const previousSize = parseFloat(engineLabel.textContent);
+    let closest = 0;
+    for (let j = 1; j < c.grid_x.length; j++) {
+      if (Math.abs(c.grid_x[j] - previousSize) <
+          Math.abs(c.grid_x[closest] - previousSize)) closest = j;
+    }
+    slider.max = c.grid_x.length - 1;
+    slider.value = closest;
+    slider.disabled = c.grid_x.length === 1;
+    updateLabels(c, closest);
+    Plotly.restyle(el, {
+      x: [c.obs_x, c.grid_x, [c.grid_x[closest]]],
+      y: [c.obs_y, c.grid_y, [c.grid_y[closest]]],
+      text: [c.obs_text, c.grid_text, [c.grid_text[closest]]]
+    }, [0, 1, 2]).then(function() {
+      Plotly.relayout(el, {"xaxis.autorange": true, "yaxis.autorange": true});
+    });
+  }
+  classSelect.addEventListener("change", changeClass);
+  slider.addEventListener("input", changeEngine);
+  updateLabels(currentClass(), selectedIndex());
+}
+', data = list(classes = explorer_classes))
+```
+
+*Figure 4. Gray points show observed configurations in the selected class. The blue line shows predictions from the final class-adjusted linear model, and the highlighted point shows the selected engine size. This plot adapts the Compact-vehicle example to all 13 classes.*
+
+The slider is restricted to the observed engine-size range of the selected class. When changing classes, the closest available slider value is selected if the previous value is unavailable. Check the displayed engine size before comparing classes. Values inside a class's observed range need not correspond to an actual available configuration. The predictions are fitted averages, not guaranteed ratings for individual vehicles or causal effects of changing an engine.
+
+## Hypothesis Test and Additional Explanatory Power
+
+```{r final-model-comparison, results='hide'}
+smaller <- lm(
+  fuel_consumption ~ vehicle_class,
+  data = model_data
+)
+
+summary(final_model)$r.squared -
+  summary(smaller)$r.squared
+
+anova(smaller, final_model)
+```
+
+The model without engine size had an R² of `r round(summary(smaller)$r.squared, 4)`, compared with `r round(s_final$r.squared, 4)` for the final model. Adding engine size increased R² by `r round(s_final$r.squared - summary(smaller)$r.squared, 4)`, an additional 31.25 percentage points of explained variance beyond vehicle class.
+
+The engine-size coefficient was positive and statistically significant, t(687) = 25.24, p < .001. Under H0 (a zero slope for engine size after holding vehicle class fixed), and assuming the model's conditions hold, this p-value is the probability of obtaining a t-statistic at least as extreme in absolute value as the observed one; it is not the probability that H0 is true. We therefore reject H0. The nested-model comparison gave F(1, 687) = 636.85, p < .001; with one predictor added, F = t², so this is the same hypothesis test rather than independent evidence.
+
+## Final Model Assumptions
+
+**Linearity:** The residual plot shows mild curvature at higher fitted values, suggesting that linearity may not be fully met.
+
+**Independence:** Residuals differ systematically across manufacturers. Although the Durbin-Watson test rejected no first-order autocorrelation in manufacturer-sorted rows, the ordering within each group was arbitrary, so the test cannot directly establish within-manufacturer dependence. Independence remains uncertain; correlated errors within manufacturers could make conventional standard errors too small.
+
+**Equal variance:** The residual plot shows no clear funnel pattern, and the Breusch-Pagan test did not reject constant variance (BP = 20.762, p = .0778). There is no strong evidence of unequal variance.
+
+**Normality:** The Q-Q plot shows deviations in both tails, and the Shapiro-Wilk test rejected normality (W = 0.99301, p = .002323). With 701 observations, these deviations may have limited effects on inference, although other assumption violations remain a concern.
+
+# Discussion
+
+Among 2025 light-duty vehicle configurations available in Canada, larger engines were associated with higher combined fuel consumption after holding vehicle class fixed (b = 1.58 L/100 km per additional liter, p < .001). We reject the null hypothesis that the class-adjusted slope is zero. Beyond vehicle class, engine size accounted for an additional 31.25 percentage points of the outcome's variance.
+
+These findings suggest that engine size provides useful information for predicting standardized fuel consumption ratings, even among vehicles in the same class. For consumers comparing vehicle configurations, engine size may help explain differences in rated fuel efficiency beyond broad vehicle categories. However, this relationship describes differences between observed configurations rather than the effect of changing the engine size of an individual vehicle.
+
+The original model was retained because adding manufacturer, despite increasing R², changed the comparison of interest and did not resolve the remaining diagnostic concerns. Several limitations remain. The influential observations include high-performance vehicles such as the Bugatti Mistral and Mustang GTD, hybrids such as the Honda Civic Hatchback Hybrid and Hyundai Sonata Hybrid, and flex-fuel trucks such as the Chevrolet Silverado and GMC Sierra. These examples suggest that differences in fuel technology and powertrain characteristics may not be fully captured by engine size and vehicle class alone. Fuel type, transmission, and cylinder count are available in the dataset but were not included in the final model; adjusting for these variables could change the estimated engine-size association. Some vehicle classes also have small sample sizes, making their estimated differences less precise. The residual diagnostics suggest mild nonlinearity, non-normality, and possible within-manufacturer dependence, which may affect conventional inference. In addition, standardized laboratory ratings may differ from real-world driving conditions, and findings for 2025 Canadian vehicles may not generalize to other years or markets. Because the data are observational, the estimated association cannot establish the causal effect of changing engine size.
+
+Future research could extend this analysis by collecting Canadian fuel consumption ratings from 2022 through 2026 and combining them into a multi-year dataset. After checking that vehicle classifications are comparable across years, researchers could fit a regression model including engine size, vehicle class, model year, and an interaction between engine size and model year. This would allow them to test whether the association between engine size and fuel consumption has changed over time. Because the same vehicle models may appear across multiple years, researchers should also identify repeated configurations and account for potential dependence among observations.
+
+
+# Generative AI Disclosure
+
+I used ChatGPT to adapt my submitted Report 2 into an HTML report, organize the web presentation, and develop interactive Plotly figures and the model explorer. The website uses the original dataset, regression models, diagnostic checks, and sensitivity analyses.
