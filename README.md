@@ -73,4 +73,4 @@ The data reflect laboratory ratings rather than real-world driving. Fuel type, t
 
 ## Project context
 
-Adapted from DS 3100: Fundamentals of Data Science, Analysis Report 2. Original R Markdown and interactive report retain the course's generative AI disclosure. Portfolio documentation, the independent Python audit and the R sensitivity extension were prepared with AI assistance and should be reviewed by the author before public release. Confirm course permission before public release.
+Adapted from DS 3100: Fundamentals of Data Science, Analysis Report 2. Original R Markdown and interactive report retain the course's generative AI disclosure.
